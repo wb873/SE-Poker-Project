@@ -314,6 +314,87 @@ describe("account balances at the table", () => {
   });
 });
 
+describe("bot chat", () => {
+  const botLobby = (id, players = ["a"]) => ({ ...lobby(id, players), bots: { enabled: true, amount: 2, difficulties: ["medium", "medium"] } });
+  const chatLines = (io) => io.emit.mock.calls.filter(([event]) => event === "chat:message").map(([, line]) => line);
+
+  async function join(id, { players = ["a"], spectate = false, socket = fakeSocket(), io = fakeIo() } = {}) {
+    LobbyDao.findById.mockResolvedValue(botLobby(id, players));
+    io.connect(socket);
+    TableController.registerTableHandlers(io, socket);
+    await socket.handlers["table:join"]({ lobbyId: id, username: "a", spectate });
+    return { io, socket, table: tableGame.getTable(id) };
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.spyOn(Math, "random").mockReturnValue(0); // bots always choose to talk
+  });
+  afterEach(() => {
+    Math.random.mockRestore();
+    useRealTimers();
+  });
+
+  test("a bot welcomes a player who sits down, after a short pause", async () => {
+    const { io } = await join("C1");
+    expect(chatLines(io)).toEqual([]);
+    await jest.advanceTimersByTimeAsync(8000);
+    const lines = chatLines(io);
+    expect(lines.length).toBeGreaterThanOrEqual(1);
+    expect(lines[0].user).toMatch(/^Bot /);
+    expect(io.to).toHaveBeenCalledWith("table:C1");
+  });
+
+  test("spectators and players coming back to their seat aren't welcomed", async () => {
+    const { io, socket } = await join("C2", { spectate: true });
+    await jest.advanceTimersByTimeAsync(8000);
+    expect(chatLines(io)).toEqual([]);
+
+    await join("C2", { io, socket });
+    await jest.advanceTimersByTimeAsync(8000);
+    io.emit.mockClear();
+    await socket.handlers["table:join"]({ lobbyId: "C2", username: "a" });
+    await jest.advanceTimersByTimeAsync(8000);
+    expect(chatLines(io)).toEqual([]);
+  });
+
+  test("bots react once when a hand ends", async () => {
+    const { io, socket, table } = await join("C3");
+    await jest.advanceTimersByTimeAsync(8000);
+    table.botChat.lastSpoke.clear(); // let the bots that said welcome speak again
+    io.emit.mockClear();
+
+    socket.handlers["table:deal"]();
+    await jest.advanceTimersByTimeAsync(2500);
+    socket.handlers["table:action"]({ action: "fold" });
+    await jest.advanceTimersByTimeAsync(2500 + 8000);
+    expect(table.phase).toBe("done");
+    const lines = chatLines(io);
+    expect(lines.length).toBeGreaterThanOrEqual(1);
+    expect(lines.length).toBeLessThanOrEqual(2);
+  });
+
+  test("bots say goodbye when a player leaves", async () => {
+    const { io, socket, table } = await join("C4", { players: ["a", "b"] });
+    await jest.advanceTimersByTimeAsync(8000);
+    table.botChat.lastSpoke.clear();
+    io.emit.mockClear();
+
+    LobbyDao.removePlayer.mockResolvedValue({ players: ["b"] });
+    await socket.handlers["table:leave"]();
+    await jest.advanceTimersByTimeAsync(8000);
+    expect(chatLines(io).length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("chat waiting to be sent is dropped when the table closes", async () => {
+    const { io, socket } = await join("C5");
+    LobbyDao.removePlayer.mockResolvedValue({ players: [] });
+    await socket.handlers["table:leave"]();
+    await jest.advanceTimersByTimeAsync(8000);
+    expect(chatLines(io)).toEqual([]);
+  });
+});
+
 describe("bots", () => {
   const botLobby = (id, players = ["a"]) => ({ ...lobby(id, players), bots: { enabled: true, amount: 2, difficulties: ["medium", "medium"] } });
   async function seatWithBots(id) {

@@ -1,5 +1,6 @@
 const LobbyDao = require("../model/LobbyDao");
 const tableGame = require("../tableGame");
+const botChat = require("../botChat");
 const sessions = require('../util/AuthSession');
 const leaderboard = require('./LeaderboardController');
 const UserDao = require("../model/UserDao");
@@ -34,6 +35,23 @@ function broadcast(io, table) {
   }
 }
 
+// Sends bot chat lines to the table after their delays, the same way player
+// messages go out (ChatController). Lines for a table that has closed are dropped.
+function sendBotChat(io, table, lines) {
+  for (const { username, text, delayMs } of lines) {
+    const timer = setTimeout(() => {
+      if (tableGame.getTable(table.lobbyId) !== table) return;
+      io.to(roomOf(table.lobbyId)).emit("chat:message", { user: username, text, sentAt: Date.now() });
+    }, delayMs);
+    timer.unref?.();
+  }
+}
+
+// After anything that can end a hand, the bots may react to how it went (once per hand)
+function chatIfHandEnded(io, table) {
+  if (table.phase === "done") sendBotChat(io, table, botChat.handEnded(table));
+}
+
 // Sets the timer for whoever's turn it is. A bot moves after a short pause; a
 // player folds if their turn timer runs out. Call this after anything that can
 // change the turn (deal, action, someone leaving).
@@ -51,6 +69,7 @@ function armTurn(io, table) {
     }
     armTurn(io, table);
     broadcast(io, table);
+    chatIfHandEnded(io, table);
   };
 
   if (tableGame.isBotTurn(table)) {
@@ -69,6 +88,7 @@ async function closeLobby(io, lobbyId) {
 // Takes a player out of the lobby and the table. Deletes the lobby if nobody is left.
 async function removeFromLobby(io, lobbyId, username) {
   const table = tableGame.getTable(lobbyId);
+  const wasSeated = Boolean(table?.seats.has(username));
   if (table) {
     tableGame.leave(table, username);
     armTurn(io, table); // if it was their turn, the next seat is up
@@ -76,7 +96,11 @@ async function removeFromLobby(io, lobbyId, username) {
 
   const updated = await LobbyDao.removePlayer(lobbyId, username);
   if (updated && updated.players.length === 0) return closeLobby(io, lobbyId);
-  if (table) broadcast(io, table);
+  if (table) {
+    broadcast(io, table);
+    chatIfHandEnded(io, table);
+    if (wasSeated) sendBotChat(io, table, botChat.playerLeft(table));
+  }
 }
 
 exports.registerTableHandlers = function (io, socket) {
@@ -118,8 +142,11 @@ exports.registerTableHandlers = function (io, socket) {
 
       const table = tableGame.getOrCreateTable(lobby);
       table.onHandSettled = handSettled;
+      const newToTable = !spectate && !table.seats.has(name);
       // Logged-in seats play with the account balance; guests get the starting 1,000
-    if (!spectate) tableGame.sitDown(table, name, user ? String(user._id) : null, user ? user.balance : null, user ? user.avatar : null);      broadcast(io, table);
+      if (!spectate) tableGame.sitDown(table, name, user ? String(user._id) : null, user ? user.balance : null, user ? user.avatar : null);
+      broadcast(io, table);
+      if (newToTable) sendBotChat(io, table, botChat.welcome(table, name));
     } catch (err) {
       fail(err.status ? err.message : "Could not join the table.");
     }
@@ -127,14 +154,17 @@ exports.registerTableHandlers = function (io, socket) {
 
   socket.on("table:deal", seated((table) => {
     tableGame.startHand(table);
+    botChat.countHand(table);
     armTurn(io, table);
     broadcast(io, table);
+    if (table.botChanges.length) sendBotChat(io, table, botChat.botsSwapped(table, table.botChanges));
   }));
 
   socket.on("table:action", seated((table, { action, cardIndex }) => {
     tableGame.act(table, socket.data.tableUser, action, cardIndex);
     armTurn(io, table);
     broadcast(io, table);
+    chatIfHandEnded(io, table);
   }));
 
   // The Exit Table button: leave right away instead of waiting for the sweeper
